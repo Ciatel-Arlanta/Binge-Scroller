@@ -85,7 +85,7 @@ class VideoChunker:
                 # Verify it actually works with a quick test
                 test_cmd = [
                     "ffmpeg", "-hide_banner", "-y",
-                    "-f", "lavfi", "-i", "color=black:s=64x64:d=0.1",
+                    "-f", "lavfi", "-i", "color=black:s=256x256:d=0.1",
                     "-c:v", encoder, "-f", "null", "-"
                 ]
                 test = subprocess.run(test_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
