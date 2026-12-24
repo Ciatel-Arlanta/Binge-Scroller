@@ -1,4 +1,15 @@
+final _digits = RegExp(r'\d+');
+
+/// Key whose plain string order is case-insensitive and puts "Episode 2" before
+/// "Episode 10".
+String naturalSortKey(String s) =>
+    s.toLowerCase().replaceAllMapped(_digits, (m) => m[0]!.padLeft(20, '0'));
+
 class VideoModel {
+  static final _namePattern =
+      RegExp(r'(.+?)_S(\d+)E(\d+)_Part(\d+)\.mp4', caseSensitive: false);
+  static final _separator = RegExp(r'[/\\]');
+
   final String path;
   final String showName;
   final int season;
@@ -6,18 +17,32 @@ class VideoModel {
   final int part;
   final String displayName;
 
+  /// False when the filename doesn't follow `Show_S01E02_Part003.mp4`, in which
+  /// case season/episode/part are placeholders and [displayName] is the filename.
+  final bool matched;
+
+  // Cached because sorting a large library compares each video many times.
+  late final String showSortKey = naturalSortKey(showName);
+  late final String pathSortKey = naturalSortKey(path);
+
   VideoModel({
     required this.path,
     required this.showName,
     required this.season,
     required this.episode,
     required this.part,
-  }) : displayName = '$showName S${season.toString().padLeft(2, '0')}E${episode.toString().padLeft(2, '0')} Part${part.toString().padLeft(3, '0')}';
+    this.matched = true,
+  }) : displayName = matched
+            ? '$showName S${_pad(season, 2)}E${_pad(episode, 2)} Part${_pad(part, 3)}'
+            : fileNameOf(path).replaceFirst(RegExp(r'\.[^.]*$'), '');
+
+  static String _pad(int n, int width) => n.toString().padLeft(width, '0');
+
+  static String fileNameOf(String path) => path.split(_separator).last;
 
   factory VideoModel.fromPath(String path) {
-    final fileName = path.split('/').last;
-    final regex = RegExp(r'(.+?)_S(\d+)E(\d+)_Part(\d+)\.mp4');
-    final match = regex.firstMatch(fileName);
+    final fileName = fileNameOf(path);
+    final match = _namePattern.firstMatch(fileName);
 
     if (match != null) {
       return VideoModel(
@@ -35,6 +60,7 @@ class VideoModel {
         season: 1,
         episode: 1,
         part: 1,
+        matched: false,
       );
     }
   }
@@ -46,6 +72,7 @@ class VideoModel {
       'season': season,
       'episode': episode,
       'part': part,
+      'matched': matched,
     };
   }
 
@@ -56,6 +83,7 @@ class VideoModel {
       season: json['season'],
       episode: json['episode'],
       part: json['part'],
+      matched: json['matched'] ?? true,
     );
   }
 }

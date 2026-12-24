@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
-import '../models/video_model.dart';
+import '../models/series.dart';
 
 class VideoService {
   static const String _defaultDirectory = 'BrokeBinge';
@@ -48,55 +48,27 @@ class VideoService {
     return targetDir;
   }
 
-  Future<List<VideoModel>> getAllVideos() async {
+  /// Scans the library folder and everything inside it.
+  Future<List<Series>> getSeries() async {
     try {
       final directory = await getVideoDirectory();
-
-      if (!await directory.exists()) {
-        debugPrint('Error: Directory ${directory.path} does not exist.');
-        return [];
-      }
-
-      final files = await directory
-          .list()
-          .where(
-            (entity) =>
-                entity is File &&
-                entity.path.toLowerCase().endsWith('.mp4'),
-          )
-          .cast<File>()
-          .toList();
-
-      debugPrint('Found ${files.length} .mp4 files.');
-
-      files.sort((a, b) => a.path.compareTo(b.path));
-
-      return files.map((file) => VideoModel.fromPath(file.path)).toList();
+      return scan(directory);
     } catch (e) {
       debugPrint('Error getting videos: $e');
       return [];
     }
   }
 
-  Future<Map<String, List<VideoModel>>> getVideosByEpisode() async {
-    final allVideos = await getAllVideos();
-    final Map<String, List<VideoModel>> episodeMap = {};
-
-    for (final video in allVideos) {
-      final episodeKey =
-          '${video.showName}_S${video.season.toString().padLeft(2, '0')}E${video.episode.toString().padLeft(2, '0')}';
-
-      if (!episodeMap.containsKey(episodeKey)) {
-        episodeMap[episodeKey] = [];
-      }
-
-      episodeMap[episodeKey]!.add(video);
-    }
-
-    episodeMap.forEach((key, videos) {
-      videos.sort((a, b) => a.part.compareTo(b.part));
-    });
-
-    return episodeMap;
+  @visibleForTesting
+  static Future<List<Series>> scan(Directory root) async {
+    if (!await root.exists()) return [];
+    final paths = await root
+        .list(recursive: true)
+        // One unreadable subfolder shouldn't hide the rest of the library.
+        .handleError((Object e) => debugPrint('Skipping unreadable entry: $e'))
+        .where((e) => e is File && e.path.toLowerCase().endsWith('.mp4'))
+        .map((e) => e.path)
+        .toList();
+    return buildSeries(root.path, paths);
   }
 }

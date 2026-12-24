@@ -1,457 +1,529 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/video_model.dart';
 
+/// One page of the feed.
+///
+/// Tap to pause (which reveals the controls), double-tap either side to skip,
+/// hold for 2x speed, drag the bar to seek.
 class VideoPlayerWidget extends StatefulWidget {
   final VideoModel video;
-  final bool autoPlay;
-  final Function()? onVideoEnd;
+
+  /// Whether this is the page being watched, rather than a preloaded neighbour.
+  final bool isActive;
+
+  /// False while the app is in the background or covered.
+  final bool isVisible;
+  final Duration startAt;
+  final double speed;
+  final bool fillScreen;
+  final void Function(Duration position, Duration duration) onProgress;
+
+  /// Null for the last video, which stops and shows the controls instead.
+  final VoidCallback? onVideoEnd;
+  final VoidCallback onBack;
+  final VoidCallback onEpisodes;
+  final VoidCallback onCycleSpeed;
+  final VoidCallback onToggleFill;
+
   const VideoPlayerWidget({
-    Key? key,
+    super.key,
     required this.video,
-    this.autoPlay = false,
-    this.onVideoEnd,
-  }) : super(key: key);
+    required this.isActive,
+    required this.isVisible,
+    required this.startAt,
+    required this.speed,
+    required this.fillScreen,
+    required this.onProgress,
+    required this.onVideoEnd,
+    required this.onBack,
+    required this.onEpisodes,
+    required this.onCycleSpeed,
+    required this.onToggleFill,
+  });
 
   @override
-  _VideoPlayerWidgetState createState() => _VideoPlayerWidgetState();
+  State<VideoPlayerWidget> createState() => _VideoPlayerWidgetState();
 }
 
 class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
+  static const _skip = Duration(seconds: 5);
+  static const _holdSpeed = 2.0;
+
   VideoPlayerController? _controller;
-  bool _isInitialized = false;
+  bool _ready = false;
   bool _hasError = false;
-  bool _isDisposed = false;
-  bool _showSeekIndicator = false;
-  String _seekDirection = '';
-  bool _shouldPause = false; // Track if video should be paused
   bool _hasEnded = false; // Latch so onVideoEnd fires once per playthrough
+  bool _userPaused = false;
+  bool _holding = false;
+  Offset _doubleTapPosition = Offset.zero;
+
+  /// Slider value while dragging, in milliseconds.
+  double? _scrubMs;
+
+  /// +1 or -1 while the skip indicator is showing.
+  int _skipDirection = 0;
+  Timer? _skipTimer;
+
+  bool get _shouldPlay => widget.isActive && widget.isVisible && !_userPaused;
 
   @override
   void initState() {
     super.initState();
-    _initializeVideo();
+    _load(widget.startAt);
   }
 
   @override
-  void didUpdateWidget(VideoPlayerWidget oldWidget) {
-    super.didUpdateWidget(oldWidget);
-
-    // Handle video path change
-    if (oldWidget.video.path != widget.video.path) {
-      _disposeController();
-      _initializeVideo();
-    }
-    // Handle play/pause when scrolling
-    else if (oldWidget.autoPlay != widget.autoPlay) {
-      _shouldPause = !widget.autoPlay;
-      _updatePlaybackState();
-    }
-  }
-
-  Future<void> _updatePlaybackState() async {
-    if (_controller != null && _isInitialized && !_isDisposed && mounted) {
-      try {
-        if (widget.autoPlay && !_shouldPause) {
-          await _controller!.play();
-        } else {
-          await _controller!.pause();
-        }
-      } catch (e) {
-        print('Error updating playback state: $e');
-      }
-    }
-  }
-
-  void _onControllerUpdate() {
-    if (_isDisposed || _controller == null) return;
-    final value = _controller!.value;
-    if (!_hasEnded &&
-        value.duration > Duration.zero &&
-        value.position >= value.duration &&
-        widget.onVideoEnd != null &&
-        widget.autoPlay) {
-      _hasEnded = true;
-      widget.onVideoEnd!();
-    }
-  }
-
-  Future<void> _initializeVideo() async {
-    VideoPlayerController? controller;
-    try {
-      _hasEnded = false;
-      controller = VideoPlayerController.file(
-        File(widget.video.path),
-        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
-      );
-      _controller = controller;
-
-      await controller.initialize();
-      // Bail if disposed or a newer init replaced this controller mid-await.
-      // Do not dispose here: _disposeController already owns teardown and
-      // would double-dispose if we disposed the same instance again.
-      if (!mounted || _isDisposed || _controller != controller) {
+  void didUpdateWidget(VideoPlayerWidget old) {
+    super.didUpdateWidget(old);
+    if (old.isActive != widget.isActive) {
+      _userPaused = false;
+      _holding = false;
+      // A preload can fail when the device runs out of video decoders, so try
+      // again now that this page is the one being watched.
+      if (widget.isActive && _hasError) {
+        _load(Duration.zero);
         return;
       }
-
-      await controller.setVolume(1.0);
-      if (!mounted || _isDisposed || _controller != controller) {
-        return;
-      }
-
-      controller.addListener(_onControllerUpdate);
-
-      if (!_isDisposed && mounted && _controller == controller) {
-        setState(() {
-          _isInitialized = true;
-        });
-      }
-
-      // Re-check autoPlay after async init — user may have scrolled away
-      if (widget.autoPlay &&
-          !_shouldPause &&
-          !_isDisposed &&
-          mounted &&
-          _controller == controller) {
-        await controller.play();
-      }
-    } catch (e) {
-      print('Error initializing video: $e');
-      if (!_isDisposed && mounted &&
-          controller != null &&
-          _controller == controller) {
-        setState(() {
-          _hasError = true;
-        });
-      }
     }
-  }
-
-  void _disposeController() {
-    if (_controller != null) {
-      _shouldPause = true;
-      _controller!.pause();
-      _controller!.dispose();
-      _controller = null;
-      _isInitialized = false;
-      _hasError = false;
-      _hasEnded = false;
+    if (old.isActive != widget.isActive ||
+        old.isVisible != widget.isVisible ||
+        old.speed != widget.speed) {
+      _syncPlayback();
     }
   }
 
   @override
   void dispose() {
-    _isDisposed = true;
-    _shouldPause = true;
-    _disposeController();
+    _skipTimer?.cancel();
+    _controller?.dispose();
     super.dispose();
   }
 
-  void _togglePlayPause() {
-    if (_controller != null && _isInitialized && !_isDisposed) {
-      setState(() {
-        if (_controller!.value.isPlaying) {
-          _shouldPause = true;
-          _controller!.pause();
-        } else {
-          // Replay from start if already at end
-          final value = _controller!.value;
-          if (value.duration > Duration.zero &&
-              value.position >= value.duration) {
-            _hasEnded = false;
-            _controller!.seekTo(Duration.zero);
-          }
-          _shouldPause = false;
-          _controller!.play();
-        }
-      });
+  Future<void> _load(Duration startAt) async {
+    _controller?.dispose();
+    final controller = VideoPlayerController.file(
+      File(widget.video.path),
+      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+    );
+    _controller = controller;
+    _ready = false;
+    _hasError = false;
+    _hasEnded = false;
+
+    // True once disposed or replaced by a newer load.
+    bool stale() => !mounted || _controller != controller;
+    try {
+      await controller.initialize();
+      if (stale()) return;
+      if (startAt > Duration.zero) await controller.seekTo(startAt);
+      if (stale()) return;
+      controller.addListener(_onTick);
+      setState(() => _ready = true);
+      await _syncPlayback();
+    } catch (e) {
+      debugPrint('Error loading ${widget.video.path}: $e');
+      if (!stale()) setState(() => _hasError = true);
     }
   }
 
-  void _seekVideo(bool forward) {
-    if (_controller != null && _isInitialized && !_isDisposed) {
-      final currentPosition = _controller!.value.position;
-      final duration = _controller!.value.duration;
-
-      final seekAmount = const Duration(seconds: 5);
-      Duration newPosition;
-
-      if (forward) {
-        newPosition = currentPosition + seekAmount;
-        if (newPosition > duration) {
-          newPosition = duration;
+  /// Makes the player match [_shouldPlay] and the chosen speed.
+  Future<void> _syncPlayback() async {
+    if (widget.isActive) {
+      WakelockPlus.toggle(enable: _shouldPlay).catchError((_) {});
+    }
+    final controller = _controller;
+    if (controller == null || !_ready || _hasError) return;
+    try {
+      if (_shouldPlay) {
+        if (_hasEnded) {
+          // Rewind before clearing the latch, or the old end position would
+          // immediately count as finishing again.
+          await controller.seekTo(Duration.zero);
+          _hasEnded = false;
         }
-        _seekDirection = '+5s';
+        await controller.setPlaybackSpeed(_holding ? _holdSpeed : widget.speed);
+        // State may have changed during the await.
+        if (mounted && _controller == controller && _shouldPlay) {
+          await controller.play();
+        }
       } else {
-        newPosition = currentPosition - seekAmount;
-        if (newPosition < Duration.zero) {
-          newPosition = Duration.zero;
-        }
-        _seekDirection = '-5s';
-        // Seeking backwards allows completion to fire again
-        _hasEnded = false;
+        await controller.pause();
       }
-
-      _controller!.seekTo(newPosition);
-
-      // Show seek indicator
-      setState(() {
-        _showSeekIndicator = true;
-      });
-
-      // Hide seek indicator after 1 second
-      Future.delayed(const Duration(seconds: 1), () {
-        if (mounted) {
-          setState(() {
-            _showSeekIndicator = false;
-          });
-        }
-      });
+    } catch (e) {
+      debugPrint('Error updating playback state: $e');
     }
   }
 
-  String _formatDuration(Duration duration) {
-    String twoDigits(int n) => n.toString().padLeft(2, '0');
-    String twoDigitMinutes = twoDigits(duration.inMinutes.remainder(60));
-    String twoDigitSeconds = twoDigits(duration.inSeconds.remainder(60));
-    return "${twoDigits(duration.inHours)}:$twoDigitMinutes:$twoDigitSeconds";
+  void _onTick() {
+    if (!mounted) return;
+    final value = _controller!.value;
+    if (value.hasError) {
+      if (!_hasError) setState(() => _hasError = true);
+      return;
+    }
+    if (!widget.isActive || value.duration <= Duration.zero) return;
+
+    widget.onProgress(value.position, value.duration);
+    if (!_hasEnded && value.position >= value.duration) {
+      _hasEnded = true;
+      if (widget.onVideoEnd != null) {
+        widget.onVideoEnd!();
+      } else {
+        setState(() => _userPaused = true);
+        _syncPlayback();
+      }
+    }
+  }
+
+  void _togglePause() {
+    setState(() => _userPaused = !_userPaused);
+    _syncPlayback();
+  }
+
+  void _seekTo(Duration target) {
+    final duration = _controller!.value.duration;
+    if (target < Duration.zero) target = Duration.zero;
+    if (target > duration) target = duration;
+    if (target < duration) _hasEnded = false;
+    _controller!.seekTo(target);
+  }
+
+  void _onDoubleTap() {
+    final forward = _doubleTapPosition.dx > context.size!.width / 2;
+    final position = _controller!.value.position;
+    _seekTo(forward ? position + _skip : position - _skip);
+    setState(() => _skipDirection = forward ? 1 : -1);
+    _skipTimer?.cancel();
+    _skipTimer = Timer(const Duration(milliseconds: 700), () {
+      if (mounted) setState(() => _skipDirection = 0);
+    });
+  }
+
+  void _setHolding(bool holding) {
+    if (_holding == holding || (holding && !_shouldPlay)) return;
+    setState(() => _holding = holding);
+    _syncPlayback();
+  }
+
+  static String _format(Duration d) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    final rest = '${two(d.inMinutes % 60)}:${two(d.inSeconds % 60)}';
+    return d.inHours > 0 ? '${d.inHours}:$rest' : rest;
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_hasError) {
-      return Container(
-        color: Colors.black,
-        child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
+    if (_hasError) return _buildError();
+    if (!_ready) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white),
+      );
+    }
+
+    final size = _controller!.value.size;
+    final isPortrait = size.height >= size.width;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        FittedBox(
+          // Filling the screen with a landscape video would crop most of it.
+          fit: widget.fillScreen && isPortrait ? BoxFit.cover : BoxFit.contain,
+          clipBehavior: Clip.hardEdge,
+          child: SizedBox(
+            width: size.width,
+            height: size.height,
+            child: VideoPlayer(_controller!),
+          ),
+        ),
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _togglePause,
+          onDoubleTapDown: (d) => _doubleTapPosition = d.localPosition,
+          onDoubleTap: _onDoubleTap,
+          onLongPressStart: (_) => _setHolding(true),
+          onLongPressEnd: (_) => _setHolding(false),
+          onLongPressCancel: () => _setHolding(false),
+        ),
+        if (_skipDirection != 0)
+          IgnorePointer(
+            child: Align(
+              alignment: Alignment(_skipDirection * 0.6, 0),
+              child: _Pill(
+                icon: _skipDirection > 0
+                    ? Icons.fast_forward
+                    : Icons.fast_rewind,
+                label: _skipDirection > 0 ? '+5s' : '-5s',
+              ),
+            ),
+          ),
+        if (_holding)
+          const IgnorePointer(
+            child: SafeArea(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: _Pill(icon: Icons.fast_forward, label: '2x'),
+              ),
+            ),
+          ),
+        if (_userPaused) ...[
+          const IgnorePointer(
+            child: Center(
+              child: Icon(
+                Icons.play_arrow_rounded,
+                size: 96,
+                color: Colors.white70,
+              ),
+            ),
+          ),
+          _buildTopBar(),
+          _buildSideButtons(isPortrait),
+        ],
+        // Updates 10 times a second; keep that from repainting the whole page.
+        RepaintBoundary(child: _buildSeekBar()),
+      ],
+    );
+  }
+
+  Widget _buildTopBar() {
+    return Align(
+      alignment: Alignment.topCenter,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Colors.black87, Colors.transparent],
+          ),
+        ),
+        child: SafeArea(
+          bottom: false,
+          child: Row(
             children: [
-              const Icon(Icons.error_outline, color: Colors.white, size: 48),
-              const SizedBox(height: 16),
-              Text(
-                'Error loading video',
-                style: TextStyle(color: Colors.white),
+              IconButton(
+                tooltip: 'Back to library',
+                icon: const Icon(Icons.arrow_back, color: Colors.white),
+                onPressed: widget.onBack,
               ),
-              const SizedBox(height: 16),
-              Text(
-                widget.video.displayName,
-                style: TextStyle(color: Colors.white),
-                textAlign: TextAlign.center,
+              Expanded(
+                child: Text(
+                  widget.video.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontSize: 16),
+                ),
               ),
+              const SizedBox(width: 16),
             ],
           ),
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    if (!_isInitialized) {
-      return Container(
-        color: Colors.black,
-        child: const Center(
-          child: CircularProgressIndicator(color: Colors.white),
+  Widget _buildSideButtons(bool isPortrait) {
+    final speed = widget.speed == widget.speed.roundToDouble()
+        ? widget.speed.toStringAsFixed(0)
+        : widget.speed.toString();
+    return SafeArea(
+      child: Align(
+        alignment: Alignment.bottomRight,
+        child: Padding(
+          padding: const EdgeInsets.only(right: 8, bottom: 80),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _SideButton(
+                icon: Icons.format_list_bulleted,
+                label: 'Episodes',
+                onPressed: widget.onEpisodes,
+              ),
+              _SideButton(
+                icon: Icons.speed,
+                label: '${speed}x',
+                onPressed: widget.onCycleSpeed,
+              ),
+              if (isPortrait)
+                _SideButton(
+                  icon: widget.fillScreen
+                      ? Icons.fullscreen_exit
+                      : Icons.fullscreen,
+                  label: widget.fillScreen ? 'Fit' : 'Fill',
+                  onPressed: widget.onToggleFill,
+                ),
+            ],
+          ),
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    // Check if video should be paused but is still playing
-    if (_shouldPause && _controller!.value.isPlaying && !_isDisposed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _controller != null) {
-          _controller!.pause();
-        }
-      });
-    }
-
-    return GestureDetector(
-      onTap: _togglePlayPause,
-      onDoubleTap: () {
-        // Default seek forward on double tap
-        _seekVideo(true);
-      },
-      child: Container(
-        color: Colors.black,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            // Video player
-            FittedBox(
-              fit: BoxFit.cover,
-              child: SizedBox(
-                width: _controller!.value.size.width,
-                height: _controller!.value.size.height,
-                child: VideoPlayer(_controller!),
-              ),
-            ),
-
-            // Seek indicator
-            if (_showSeekIndicator)
-              Positioned(
-                top: 50,
-                left: 0,
-                right: 0,
-                child: Center(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black87,
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          _seekDirection.startsWith('+')
-                              ? Icons.fast_forward
-                              : Icons.fast_rewind,
-                          color: Colors.white,
-                          size: 24,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          _seekDirection,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-            // Video title (shown when paused) — reactive to controller ticks
-            ValueListenableBuilder<VideoPlayerValue>(
-              valueListenable: _controller!,
-              builder: (context, value, child) {
-                if (value.isPlaying) {
-                  return const SizedBox.shrink();
-                }
-                return Positioned(
-                  bottom: 80, // Moved up to make room for progress bar
-                  left: 0,
-                  right: 0,
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black54,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        widget.video.displayName,
-                        style: const TextStyle(color: Colors.white),
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-
-            // Progress bar and time display
-            Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Colors.transparent, Colors.black54],
-                  ),
-                ),
-                child: Column(
-                  children: [
-                    // Progress bar
-                    ValueListenableBuilder<VideoPlayerValue>(
-                      valueListenable: _controller!,
-                      builder: (context, value, child) {
-                        final durMs = value.duration.inMilliseconds;
-                        final progress = durMs > 0
-                            ? (value.position.inMilliseconds / durMs)
-                                .clamp(0.0, 1.0)
-                            : 0.0;
-                        return LinearProgressIndicator(
-                          value: progress,
-                          backgroundColor: Colors.white24,
-                          valueColor: const AlwaysStoppedAnimation<Color>(
-                            Colors.red,
-                          ),
-                          minHeight: 3,
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 4),
-                    // Time display
-                    ValueListenableBuilder<VideoPlayerValue>(
-                      valueListenable: _controller!,
-                      builder: (context, value, child) {
-                        return Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              _formatDuration(value.position),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                              ),
-                            ),
-                            Text(
-                              _formatDuration(value.duration),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-            // Tap zones for seeking (optional - double tap anywhere to seek forward)
-            Positioned(
-              left: 0,
-              right: 0,
-              top: 0,
-              bottom: 0,
-              child: Row(
+  Widget _buildSeekBar() {
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Colors.transparent, Colors.black54],
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          child: ValueListenableBuilder<VideoPlayerValue>(
+            valueListenable: _controller!,
+            builder: (context, value, _) {
+              final max = value.duration.inMilliseconds.toDouble();
+              final current =
+                  (_scrubMs ?? value.position.inMilliseconds.toDouble()).clamp(
+                    0.0,
+                    max,
+                  );
+              const timeStyle = TextStyle(color: Colors.white, fontSize: 12);
+              return Row(
                 children: [
-                  // Left side - double tap to rewind
+                  const SizedBox(width: 16),
+                  Text(
+                    _format(Duration(milliseconds: current.round())),
+                    style: timeStyle,
+                  ),
                   Expanded(
-                    child: GestureDetector(
-                      onDoubleTap: () => _seekVideo(false),
-                      child: Container(color: Colors.transparent),
+                    // Slider fills the available height, which would otherwise
+                    // cover the whole video and swallow its gestures.
+                    child: SizedBox(
+                      height: 48,
+                      child: SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          trackHeight: 3,
+                          thumbShape: RoundSliderThumbShape(
+                            enabledThumbRadius: _scrubMs != null ? 8 : 5,
+                          ),
+                          activeTrackColor: Colors.red,
+                          inactiveTrackColor: Colors.white24,
+                          thumbColor: Colors.red,
+                        ),
+                        child: Slider(
+                          max: max,
+                          value: current,
+                          semanticFormatterCallback: (ms) =>
+                              _format(Duration(milliseconds: ms.round())),
+                          onChanged: (ms) => setState(() => _scrubMs = ms),
+                          onChangeEnd: (ms) {
+                            _seekTo(Duration(milliseconds: ms.round()));
+                            setState(() => _scrubMs = null);
+                          },
+                        ),
+                      ),
                     ),
                   ),
-                  // Right side - double tap to fast forward
-                  Expanded(
-                    child: GestureDetector(
-                      onDoubleTap: () => _seekVideo(true),
-                      child: Container(color: Colors.transparent),
-                    ),
-                  ),
+                  Text(_format(value.duration), style: timeStyle),
+                  const SizedBox(width: 16),
                 ],
-              ),
-            ),
-          ],
+              );
+            },
+          ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildError() {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(Icons.error_outline, color: Colors.white, size: 48),
+          const SizedBox(height: 16),
+          const Text(
+            "Couldn't play this video",
+            style: TextStyle(color: Colors.white),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            widget.video.displayName,
+            style: const TextStyle(color: Colors.white70),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: () {
+              _load(Duration.zero);
+              setState(() {}); // Show the spinner while it loads.
+            },
+            child: const Text('Try again'),
+          ),
+          TextButton(
+            onPressed: widget.onBack,
+            child: const Text('Back to library'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Pill extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  const _Pill({required this.icon, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.black87,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: Colors.white, size: 24),
+          const SizedBox(width: 8),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SideButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onPressed;
+  const _SideButton({
+    required this.icon,
+    required this.label,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        foregroundColor: Colors.white,
+        minimumSize: const Size(72, 64),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 28),
+          const SizedBox(height: 4),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
       ),
     );
   }

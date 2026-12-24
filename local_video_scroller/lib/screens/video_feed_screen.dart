@@ -1,209 +1,122 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:provider/provider.dart';
 import 'package:preload_page_view/preload_page_view.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:provider/provider.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+import '../models/series.dart';
 import '../providers/video_state_provider.dart';
+import '../widgets/episode_sheet.dart';
 import '../widgets/video_player_widget.dart';
 
+/// Vertical feed of one series, starting where the user left off unless
+/// [startIndex] is given.
 class VideoFeedScreen extends StatefulWidget {
-  const VideoFeedScreen({Key? key}) : super(key: key);
+  final Series series;
+  final int? startIndex;
+  const VideoFeedScreen({super.key, required this.series, this.startIndex});
 
   @override
   State<VideoFeedScreen> createState() => _VideoFeedScreenState();
 }
 
-class _VideoFeedScreenState extends State<VideoFeedScreen> with WidgetsBindingObserver {
-  PreloadPageController? _pageController;
-  bool _hasPermission = false;
-  bool _isAppInBackground = false;
+class _VideoFeedScreenState extends State<VideoFeedScreen>
+    with WidgetsBindingObserver {
+  late final VideoStateProvider _library = context.read<VideoStateProvider>();
+  late final PreloadPageController _pageController;
+  late int _index;
+
+  /// Applies to the first video only; cleared once the user moves on.
+  Duration _startAt = Duration.zero;
+  bool _inForeground = true;
+  bool _sheetOpen = false;
+
+  Series get _series => widget.series;
 
   @override
   void initState() {
     super.initState();
-    _checkPermissions();
-    // Add page visibility listener
     WidgetsBinding.instance.addObserver(this);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+
+    final resume = _library.resumePoint(_series);
+    _index = widget.startIndex ?? resume.index;
+    if (_index == resume.index) _startAt = resume.position;
+    _pageController = PreloadPageController(initialPage: _index);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _pageController?.dispose();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    WakelockPlus.disable().catchError((_) {});
+    _library.flush();
+    _pageController.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    super.didChangeAppLifecycleState(state);
-
-    switch (state) {
-      case AppLifecycleState.paused:
-      case AppLifecycleState.inactive:
-      case AppLifecycleState.hidden:
-        // Rebuild so itemBuilder passes autoPlay=false and players pause.
-        // inactive/hidden cover screen lock before paused fires.
-        setState(() {
-          _isAppInBackground = true;
-        });
-        break;
-      case AppLifecycleState.resumed:
-        setState(() {
-          _isAppInBackground = false;
-        });
-        // User may have granted permission in system settings.
-        if (!_hasPermission) {
-          _checkPermissions();
-        }
-        break;
-      case AppLifecycleState.detached:
-        break;
-    }
+    // inactive/hidden cover screen lock before paused fires.
+    final inForeground = state == AppLifecycleState.resumed;
+    if (inForeground == _inForeground) return;
+    if (!inForeground) _library.flush();
+    setState(() => _inForeground = inForeground);
   }
 
-  Future<void> _checkPermissions() async {
-    var status = await Permission.videos.request();
-    if (status.isDenied) {
-      // Android <=12 maps videos to storage; try legacy storage next.
-      status = await Permission.storage.request();
-    }
-
-    if (status.isGranted || status.isLimited) {
-      if (mounted) {
-        setState(() {
-          _hasPermission = true;
-        });
-      }
-      return;
-    }
-
-    if (status.isPermanentlyDenied) {
-      _showPermissionDeniedDialog();
-    } else if (mounted) {
-      // Soft deny: keep the grant button on the permission screen.
-      setState(() {
-        _hasPermission = false;
-      });
-    }
+  void _onPageChanged(int index) {
+    setState(() {
+      _index = index;
+      _startAt = Duration.zero;
+    });
+    _library.saveProgress(_series, index, Duration.zero, Duration.zero);
   }
 
-  void _showPermissionDeniedDialog() {
-    showDialog(
-      context: context,
-      builder: (BuildContext context) {
-        return AlertDialog(
-          title: const Text('Permission Required'),
-          content: const Text(
-            'This app needs access to your videos to function. Please grant the permission in settings.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            TextButton(
-              onPressed: () {
-                Navigator.of(context).pop();
-                openAppSettings();
-              },
-              child: const Text('Open Settings'),
-            ),
-          ],
-        );
-      },
-    );
+  Future<void> _pickEpisode() async {
+    setState(() => _sheetOpen = true);
+    final index =
+        await showEpisodeSheet(context, _series, currentIndex: _index);
+    if (!mounted) return;
+    setState(() => _sheetOpen = false);
+    if (index != null && index != _index) _pageController.jumpToPage(index);
   }
 
   @override
   Widget build(BuildContext context) {
-    if (!_hasPermission) {
-      return Scaffold(
-        body: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.folder_off, size: 100, color: Colors.grey),
-              const SizedBox(height: 16),
-              const Text(
-                'Storage Permission Required',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 24),
-              ElevatedButton(
-                onPressed: _checkPermissions,
-                child: const Text('Grant Permission'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return Consumer<VideoStateProvider>(
-      builder: (context, videoState, child) {
-        if (videoState.isLoading) {
-          return const Scaffold(
-            backgroundColor: Colors.black,
-            body: Center(child: CircularProgressIndicator()),
-          );
-        }
-
-        if (videoState.videos.isEmpty) {
-          return Scaffold(
-            backgroundColor: Colors.black,
-            body: Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: const [
-                  Icon(Icons.videocam_off, size: 64, color: Colors.grey),
-                  SizedBox(height: 16),
-                  Text(
-                    "No videos found in BrokeBinge folder",
-                    style: TextStyle(color: Colors.white),
-                  ),
-                ],
-              ),
-            ),
-          );
-        }
-
-        _pageController ??= PreloadPageController(
-          initialPage: videoState.currentIndex,
-          viewportFraction: 1.0,
-        );
-
-        return Scaffold(
-          backgroundColor: Colors.black,
-          body: PreloadPageView.builder(
-            controller: _pageController,
-            scrollDirection: Axis.vertical,
-            itemCount: videoState.videos.length,
-            preloadPagesCount: 2,
-            onPageChanged: (index) {
-              videoState.updateIndex(index);
-            },
-            itemBuilder: (context, index) {
-              final video = videoState.videos[index];
-              final isCurrent = index == videoState.currentIndex;
-              // Only play if it's the current video AND app is not in background
-              final shouldAutoPlay = isCurrent && !_isAppInBackground;
-              
-              return VideoPlayerWidget(
-                video: video,
-                autoPlay: shouldAutoPlay,
-                onVideoEnd: () {
-                  if (index < videoState.videos.length - 1) {
-                    _pageController?.nextPage(
+    final settings = context.watch<VideoStateProvider>();
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: PreloadPageView.builder(
+        controller: _pageController,
+        scrollDirection: Axis.vertical,
+        itemCount: _series.videos.length,
+        // One either side. Each open player holds a decoder and its own buffer.
+        preloadPagesCount: 1,
+        onPageChanged: _onPageChanged,
+        itemBuilder: (context, index) {
+          final isLast = index == _series.videos.length - 1;
+          return VideoPlayerWidget(
+            key: ValueKey(_series.videos[index].path),
+            video: _series.videos[index],
+            isActive: index == _index,
+            isVisible: _inForeground && !_sheetOpen,
+            startAt: index == _index ? _startAt : Duration.zero,
+            speed: settings.speed,
+            fillScreen: settings.fillScreen,
+            onProgress: (position, duration) =>
+                _library.saveProgress(_series, index, position, duration),
+            onVideoEnd: isLast
+                ? null
+                : () => _pageController.nextPage(
                       duration: const Duration(milliseconds: 300),
                       curve: Curves.easeInOut,
-                    );
-                  }
-                },
-              );
-            },
-          ),
-        );
-      },
+                    ),
+            onBack: () => Navigator.of(context).maybePop(),
+            onEpisodes: _pickEpisode,
+            onCycleSpeed: _library.cycleSpeed,
+            onToggleFill: _library.toggleFillScreen,
+          );
+        },
+      ),
     );
   }
 }
